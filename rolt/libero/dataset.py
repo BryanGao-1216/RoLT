@@ -11,12 +11,15 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import random
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
 from einops import rearrange
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
@@ -28,7 +31,23 @@ from . import plan_codec
 
 logger: logging.Logger = logging.getLogger(__name__)
 
-CAMERAS = ("image", "wrist_image")
+# (agentview / third-person, wrist) camera keys for LeRobot v2.1 and v3.0 LIBERO datasets.
+V2_CAMERAS = ("image", "wrist_image")
+V3_CAMERAS = ("observation.images.image", "observation.images.image2")
+
+
+def _resolve_cameras(meta: LeRobotDatasetMetadata, cameras: Sequence[str] | None) -> tuple[str, ...]:
+    if cameras:
+        return tuple(cameras)
+    features = getattr(meta, "features", {}) or {}
+    if all(c in features for c in V2_CAMERAS):
+        return V2_CAMERAS
+    if all(c in features for c in V3_CAMERAS):
+        return V3_CAMERAS
+    cam_keys = tuple(getattr(meta, "camera_keys", ()) or ())
+    if cam_keys:
+        return cam_keys
+    raise ValueError(f"Could not detect camera keys from dataset features: {sorted(features)}")
 
 
 def color_jitter(rgb: np.ndarray, brightness: float, contrast: float, saturation: float, hue: float) -> np.ndarray:
@@ -59,6 +78,9 @@ class LiberoDataset(Dataset):
         plan_horizon: int,
         forced_start_max: int = 0,
         forced_start_prob: float = 0.5,
+        cameras: Sequence[str] | None = None,
+        video_backend: str | None = "pyav",
+        repo_id: str | None = None,
     ) -> None:
         self.history = history
         self.jitter = (brightness, contrast, saturation, hue)
@@ -69,23 +91,62 @@ class LiberoDataset(Dataset):
         self.forced_start_prob = float(forced_start_prob)
         self.system_prompt = plan_codec.system_prompt(control_hz, plan_horizon)
 
-        fps = LeRobotDatasetMetadata(repo_id="physical-intelligence/libero", root=root).fps
+        if repo_id is None:
+            repo_id = f"local/{Path(root).resolve().name}" if Path(root).is_dir() else "physical-intelligence/libero"
+        meta = LeRobotDatasetMetadata(repo_id=repo_id, root=root)
+        self.cameras = _resolve_cameras(meta, cameras)
+        fps = float(meta.fps)
         offsets = [-x * history_stride / fps for x in range(history - 1, -1, -1)]
-        self.dataset = LeRobotDataset(
-            repo_id="physical-intelligence/libero", root=root, delta_timestamps={cam: list(offsets) for cam in CAMERAS}
-        )
+        ds_kwargs: dict = {
+            "repo_id": repo_id,
+            "root": root,
+            "delta_timestamps": {cam: list(offsets) for cam in self.cameras},
+        }
+        if video_backend and "video_backend" in inspect.signature(LeRobotDataset.__init__).parameters:
+            ds_kwargs["video_backend"] = video_backend
+        self.dataset = LeRobotDataset(**ds_kwargs)
         self.commands = self._load_commands(root)
-        logger.info("LiberoDataset: root=%s len=%d fps=%s", root, len(self.dataset), fps)
+        logger.info(
+            "LiberoDataset: root=%s len=%d episodes=%d fps=%s cameras=%s version=%s",
+            root,
+            len(self.dataset),
+            len(self.commands),
+            fps,
+            self.cameras,
+            meta.info.get("codebase_version", "unknown"),
+        )
 
     @staticmethod
     def _load_commands(root: str) -> dict[int, np.ndarray]:
-        """Delta commands of every episode (plan targets need commands beyond LeRobot's window)."""
-        out = {}
-        for path in sorted(Path(root).glob("data/chunk-*/episode_*.parquet")):
-            df = pd.read_parquet(path, columns=["episode_index", "actions"])
-            out[int(df["episode_index"].iloc[0])] = np.stack(df["actions"].to_numpy()).astype(np.float64)
-        if not out:
-            raise FileNotFoundError(f"no episode parquet files under {root}/data")
+        """Delta commands of every episode (supports both LeRobot v2 episode_*.parquet and v3 file-*.parquet)."""
+        files = sorted(Path(root).glob("data/chunk-*/*.parquet"))
+        if not files:
+            raise FileNotFoundError(f"no parquet files under {root}/data")
+        schema_names = set(pq.read_schema(files[0]).names)
+        action_col = "action" if "action" in schema_names else "actions"
+        if action_col not in schema_names:
+            raise KeyError(f"no 'action' or 'actions' column in {files[0]} (columns: {sorted(schema_names)})")
+        has_frame_index = "frame_index" in schema_names
+        cols = ["episode_index", action_col] + (["frame_index"] if has_frame_index else [])
+
+        chunks: dict[int, list[tuple[np.ndarray | None, np.ndarray]]] = {}
+        for path in files:
+            df = pd.read_parquet(path, columns=cols)
+            for ep_id, group in df.groupby("episode_index", sort=False):
+                fi = group["frame_index"].to_numpy() if has_frame_index else None
+                act = np.stack(group[action_col].to_numpy()).astype(np.float64)
+                chunks.setdefault(int(ep_id), []).append((fi, act))
+
+        out: dict[int, np.ndarray] = {}
+        for ep_id, parts in chunks.items():
+            if len(parts) == 1:
+                fi, act = parts[0]
+            else:
+                act = np.concatenate([a for _, a in parts], axis=0)
+                fi = np.concatenate([f for f, _ in parts], axis=0) if has_frame_index else None
+            if fi is not None and not np.all(fi[:-1] <= fi[1:]):
+                act = act[np.argsort(fi)]
+            out[ep_id] = act
         return out
 
     def _plan_text(self, sample: dict, k: int) -> tuple[str | None, str]:
@@ -110,7 +171,12 @@ class LiberoDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict:
         sample = self.dataset[idx]
-        frames = [rearrange(sample[cam] * 255.0, "hi c h w -> hi 1 h w c") for cam in CAMERAS]
+        frames = []
+        for cam in self.cameras:
+            img = sample[cam]
+            if img.ndim == 3:
+                img = img.unsqueeze(0)
+            frames.append(rearrange(img * 255.0, "hi c h w -> hi 1 h w c"))
         rgb = color_jitter(torch.cat(frames, dim=1).numpy(), *self.jitter)
         # history-major, then camera: the order the "Picture N:" labels refer to
         images = [Image.fromarray(rgb[j][c]) for j in range(rgb.shape[0]) for c in range(rgb.shape[1])]

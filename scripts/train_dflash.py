@@ -22,19 +22,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 import yaml
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForImageTextToText, Qwen3Config
+from transformers import AutoModelForImageTextToText, Qwen3Config, TrainingArguments
 from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP, Qwen3RMSNorm, Qwen3RotaryEmbedding, rotate_half
-from trl import SFTConfig, TrlParser
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from rolt.libero import collator as libero_collator, model as libero_model  # noqa: E402
 from rolt.libero.dataset import LiberoDataset  # noqa: E402
-from rolt.libero.trainer import LiberoArguments  # noqa: E402
-from rolt.robots import collator as robots_collator, model as robots_model  # noqa: E402
-from rolt.robots.dataset import RoltDataset  # noqa: E402
-from rolt.robots.embodiments import EMBODIMENTS  # noqa: E402
-from rolt.robots.trainer import RobotsArguments  # noqa: E402
+from rolt.libero.trainer import LiberoArguments, parse_args_and_config  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger: logging.Logger = logging.getLogger("train_dflash")
@@ -49,9 +44,15 @@ def build_target_layer_ids(num_target_layers: int, num_features: int) -> list[in
 
 
 def draft_config(tcfg, layers: int, block: int, target_layer_ids: list[int], mask_token_id: int,
-                 heads: int = 32, kv_heads: int = 8, head_dim: int = 128) -> Qwen3Config:
-    """Qwen3 config of the draft: target widths for hidden / MLP (shared embeddings and LM head), attention geometry of
-    the released Qwen3.5-4B DFlash draft (32 x 128 heads, 8 KV heads), full attention (plans are short)."""
+                 heads: int | None = None, kv_heads: int | None = None, head_dim: int | None = None) -> Qwen3Config:
+    """Qwen3 config of the draft: target widths for hidden / MLP (shared embeddings and LM head), full attention.
+    Defaults match the released Qwen3.5-4B DFlash draft when hidden_size >= 2560, else follow the target model."""
+    if heads is None:
+        heads = 32 if tcfg.hidden_size >= 2560 else tcfg.num_attention_heads
+    if kv_heads is None:
+        kv_heads = 8 if tcfg.hidden_size >= 2560 else tcfg.num_key_value_heads
+    if head_dim is None:
+        head_dim = 128 if tcfg.hidden_size >= 2560 else getattr(tcfg, "head_dim", tcfg.hidden_size // heads)
     return Qwen3Config(
         hidden_size=tcfg.hidden_size, intermediate_size=tcfg.intermediate_size, num_hidden_layers=layers,
         num_attention_heads=heads, num_key_value_heads=kv_heads,
@@ -250,6 +251,12 @@ def save(draft: DFlashDraft, cfg: Qwen3Config, out: str) -> None:
 def build_data(config: str, ckpt: str, overrides: list[str]):
     """-> (processor, dataset, collate_fn) of the checkpoint's training recipe, with right-padded (unpacked) batches."""
     if "embodiment" in yaml.safe_load(open(config)):
+        from rolt.robots import collator as robots_collator, model as robots_model
+        from rolt.robots.dataset import RoltDataset
+        from rolt.robots.embodiments import EMBODIMENTS
+        from rolt.robots.trainer import RobotsArguments
+        from trl import SFTConfig, TrlParser
+
         args, _ = TrlParser(dataclass_types=[RobotsArguments, SFTConfig]).parse_args_and_config(
             ["--config", config, "--output_dir", "/tmp/dflash_unused", *overrides])
         emb = EMBODIMENTS[args.embodiment]
@@ -257,14 +264,16 @@ def build_data(config: str, ckpt: str, overrides: list[str]):
         dataset = RoltDataset(emb, args.pack_dir, args.video_root, sampling=args.sampling, sampler=args.sampler,
                               forced_start_max=args.forced_start_max, forced_start_prob=args.forced_start_prob)  # fmt: skip
         return processor, dataset, robots_collator.Collator(processor).padded
-    args, _ = TrlParser(dataclass_types=[LiberoArguments, SFTConfig]).parse_args_and_config(
-        ["--config", config, "--output_dir", "/tmp/dflash_unused", *overrides])
+    args, _ = parse_args_and_config(
+        (LiberoArguments, TrainingArguments), ["--config", config, "--output_dir", "/tmp/dflash_unused", *overrides]
+    )
     processor = libero_model.load_processor(ckpt)
     dataset = LiberoDataset(args.root, history=args.history, history_stride=args.history_stride,
                             brightness=args.brightness, contrast=args.contrast, saturation=args.saturation, hue=args.hue,
                             tau=args.tau, rot_per_mm=args.rot_per_mm, control_hz=args.control_hz,
                             plan_horizon=args.plan_horizon, forced_start_max=args.forced_start_max,
-                            forced_start_prob=args.forced_start_prob)  # fmt: skip
+                            forced_start_prob=args.forced_start_prob, cameras=args.cameras,
+                            video_backend=args.video_backend)  # fmt: skip
     return processor, dataset, libero_collator.Collator(processor)
 
 

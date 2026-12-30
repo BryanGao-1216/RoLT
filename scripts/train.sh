@@ -14,18 +14,30 @@ cd "$(dirname "$0")/.."
 B=${1:?usage: $0 <libero|robotwin|gr1> [overrides]}
 shift
 ENVS=${ENVS:-envs}
-PY=$ENVS/train/bin/python
-HF=$ENVS/train/bin/hf
+if [ -n "${PY:-}" ]; then
+  :
+elif [ -x "$ENVS/train/bin/python" ]; then
+  PY=$ENVS/train/bin/python
+else
+  PY=$(command -v python)
+fi
+HF=${HF:-$ENVS/train/bin/hf}
 NNODES=${NNODES:-1}
 NGPU=$($PY -c "import torch; print(torch.cuda.device_count())")
 GPU_GB=$($PY -c "import torch; print(torch.cuda.get_device_properties(0).total_memory >> 30)")
 
 case $B in
-  libero) SCRIPT=train_libero.py BATCH=384 CAP=12 DRAFT_STEPS=6000 DRAFT_BATCH=64 ;;
+  libero) SCRIPT=train_libero.py BATCH=384 CAP=24 DRAFT_STEPS=6000 DRAFT_BATCH=64 ;;
   robotwin) SCRIPT=train_robots.py BATCH=64 CAP=8 DRAFT_STEPS=4000 DRAFT_BATCH=32 ;;
   gr1) SCRIPT=train_robots.py BATCH=256 CAP=16 DRAFT_STEPS=4000 DRAFT_BATCH=32 ;;
   *) echo "unknown benchmark: $B" >&2; exit 1 ;;
 esac
+
+CFG=configs/$B.yaml
+OUT=$(awk '/^output_dir:/ {print $2}' "$CFG")
+OUT=${OUT:-outputs/$B}
+MODEL_ID=$(awk '/^model_id:/ {print $2}' "$CFG")
+DATA_ROOT=$(awk '/^root:/ {print $2}' "$CFG")
 
 download() {  # <model|dataset> <repo> <dir> [hf download args...]
   [ -f "$3/.complete" ] && return
@@ -33,7 +45,13 @@ download() {  # <model|dataset> <repo> <dir> [hf download args...]
   touch "$3/.complete"
 }
 case $B in
-  libero) download dataset physical-intelligence/libero data/libero ;;
+  libero)
+    if [ -n "$DATA_ROOT" ] && [ -d "$DATA_ROOT" ]; then
+      echo "using local LIBERO dataset: $DATA_ROOT"
+    else
+      download dataset physical-intelligence/libero data/libero
+    fi
+    ;;
   robotwin)
     download dataset StarVLA/RoboTwin-Randomized data/robotwin --include "Clean/*" "Randomized/*"
     [ -f data/robotwin_pack/meta.json ] ||
@@ -43,7 +61,7 @@ case $B in
     [ -f data/gr1_pack/meta.json ] || $PY scripts/prepare_gr1.py --src data/gr1 --out data/gr1_pack ;;
 esac
 
-CFG=configs/$B.yaml OUT=outputs/$B WORLD=$((NGPU * NNODES))
+WORLD=$((NGPU * NNODES))
 for b in "$BATCH" "$DRAFT_BATCH"; do
   if [ $((b % WORLD)) -ne 0 ]; then echo "global batch $b is not divisible by $WORLD GPUs" >&2; exit 1; fi
 done
@@ -62,8 +80,17 @@ else
     --per_device_train_batch_size "$PER" --gradient_accumulation_steps $((BATCH / (PER * WORLD))) "$@"
 fi
 
-if [ -f "${OUT}_dflash/.complete" ]; then echo "${OUT}_dflash exists"; exit; fi
-download model z-lab/Qwen3.5-4B-DFlash checkpoints/Qwen3.5-4B-DFlash
+if [ "${SKIP_DFLASH:-0}" = "1" ]; then echo "SKIP_DFLASH=1, skipping DFlash"; exit 0; fi
+if [ -f "${OUT}_dflash/.complete" ]; then echo "${OUT}_dflash exists"; exit 0; fi
+if [[ "$MODEL_ID" == *"Qwen3.5-4B"* ]]; then
+  download model z-lab/Qwen3.5-4B-DFlash checkpoints/Qwen3.5-4B-DFlash
+  DFLASH_INIT=(--init_draft checkpoints/Qwen3.5-4B-DFlash)
+elif [ "${RUN_DFLASH:-0}" = "1" ]; then
+  DFLASH_INIT=()
+else
+  echo "non-4B backbone ($MODEL_ID): skipping DFlash draft (set RUN_DFLASH=1 to train from scratch)"
+  exit 0
+fi
 run scripts/train_dflash.py --config "$CFG" --ckpt "$OUT/final" --out "${OUT}_dflash" \
-  --init_draft checkpoints/Qwen3.5-4B-DFlash --steps "$DRAFT_STEPS" --batch $((DRAFT_BATCH / WORLD)) --lr 3e-4
+  "${DFLASH_INIT[@]}" --steps "$DRAFT_STEPS" --batch $((DRAFT_BATCH / WORLD)) --lr 3e-4
 touch "${OUT}_dflash/.complete"

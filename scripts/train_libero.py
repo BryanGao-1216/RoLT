@@ -27,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from rolt.libero.collator import Collator  # noqa: E402
 from rolt.libero.dataset import LiberoDataset  # noqa: E402
 from rolt.libero.model import load_model, load_processor  # noqa: E402
-from rolt.libero.trainer import LiberoArguments, resolve_resume, RoltTrainer  # noqa: E402
-from trl import SFTConfig, TrlParser  # noqa: E402
+from rolt.libero.trainer import LiberoArguments, parse_args_and_config, resolve_resume, RoltTrainer  # noqa: E402
+from transformers import TrainingArguments  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -40,14 +40,34 @@ def write_stats(output_dir: str, stats: dict) -> None:
 
 
 def main() -> None:
-    args, training_args = TrlParser(dataclass_types=[LiberoArguments, SFTConfig]).parse_args_and_config()
+    args, training_args = parse_args_and_config((LiberoArguments, TrainingArguments))
     training_args.dataloader_drop_last = True
     training_args.dataloader_persistent_workers = training_args.dataloader_num_workers > 0
     training_args.dataloader_pin_memory = training_args.dataloader_num_workers == 0
-    # Truncation would cut vision tokens; the collator builds the batch itself.
-    training_args.max_length = None
+    # The collator builds the multimodal batch itself; keep all dataset columns intact.
     training_args.remove_unused_columns = False
-    training_args.dataset_kwargs = {"skip_prepare_dataset": True}
+    if training_args.ddp_find_unused_parameters is None:
+        training_args.ddp_find_unused_parameters = False
+
+    callbacks = []
+    report_to = training_args.report_to
+    if isinstance(report_to, str):
+        report_to = [report_to]
+    else:
+        report_to = list(report_to or [])
+    if "swanlab" in report_to:
+        # Use swanlab's own Transformers callback directly (transformers 5.5's built-in callback calls
+        # swanlab.get_run() before init, which raises RuntimeError in swanlab >= 0.10).
+        from swanlab.integration.transformers import SwanLabCallback
+
+        report_to = [r for r in report_to if r != "swanlab"]
+        training_args.report_to = report_to
+        swanlab_cb = SwanLabCallback(
+            project=os.environ.get("SWANLAB_PROJECT") or args.swanlab_project,
+            experiment_name=training_args.run_name,
+            mode=os.environ.get("SWANLAB_MODE") or args.swanlab_mode,
+        )
+        callbacks.append(swanlab_cb)
 
     model = load_model(args.model_id)
     processor = load_processor(args.model_id)
@@ -65,6 +85,8 @@ def main() -> None:
         plan_horizon=args.plan_horizon,
         forced_start_max=args.forced_start_max,
         forced_start_prob=args.forced_start_prob,
+        cameras=args.cameras,
+        video_backend=args.video_backend,
     )
     if int(os.environ.get("RANK", "0")) == 0:
         write_stats(training_args.output_dir, args.stats())
@@ -75,6 +97,7 @@ def main() -> None:
         train_dataset=dataset,
         data_collator=Collator(processor),
         processing_class=processor,
+        callbacks=callbacks,
     )
     trainer.train(resume_from_checkpoint=resolve_resume(training_args))
 

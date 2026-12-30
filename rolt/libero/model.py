@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 IMG_SIZE = 256
@@ -23,8 +24,31 @@ PIXELS = IMG_SIZE * IMG_SIZE
 _PLAN_STRINGS = ("-", ";", "; ", " -", "open", " open", "close", " close", "open;", "close;")
 
 
-def load_model(model_id: str) -> torch.nn.Module:
-    return AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.bfloat16, attn_implementation="sdpa")
+def load_model(model_id: str, attn_implementation: str = "sdpa") -> torch.nn.Module:
+    return AutoModelForImageTextToText.from_pretrained(
+        model_id, dtype=torch.bfloat16, attn_implementation=attn_implementation
+    )
+
+
+def plan_loss(model: torch.nn.Module, inputs: dict, num_items_in_batch=None) -> torch.Tensor:
+    """Cross-entropy over supervised plan tokens only, avoiding full-sequence LM-head logits in VRAM."""
+    inputs = dict(inputs)
+    labels = inputs.pop("labels")
+    core = model.module if hasattr(model, "module") else model
+    cap: dict[str, torch.Tensor] = {}
+    handle = core.model.language_model.norm.register_forward_hook(lambda m, i, o: cap.__setitem__("h", o))
+    try:
+        model(**inputs, logits_to_keep=1, use_cache=False)
+    finally:
+        handle.remove()
+    tgt = labels[:, 1:]
+    mask = tgt != -100
+    logits = core.lm_head(cap["h"][:, :-1][mask]).float()
+    loss = F.cross_entropy(logits, tgt[mask], reduction="sum")
+    denom = num_items_in_batch if num_items_in_batch is not None else mask.sum().clamp(min=1)
+    if torch.is_tensor(denom):
+        denom = denom.to(loss.device)
+    return loss / denom
 
 
 def load_processor(model_id: str) -> Any:

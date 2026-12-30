@@ -37,6 +37,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--plan_ahead_prefix", action="store_true", help="forced start: the K committed commands begin the plan")
     p.add_argument("--suites", default=",".join(("libero_spatial", "libero_object", "libero_goal", "libero_10")))
     p.add_argument("--max_episodes_per_task", type=int, default=0, help="first N initial states per task (0 = all 50)")
+    p.add_argument("--max_tasks_per_suite", type=int, default=0, help="first N tasks per suite (0 = all)")
+    p.add_argument("--categories", default="", help="LIBERO-plus only: comma-separated perturbation categories to run")
+    p.add_argument("--task_classification", default=None, help="optional path to LIBERO-plus task_classification.json")
     p.add_argument("--log_dir", default=None, help="default: outputs/eval_libero/<checkpoint name>_k<K>")
     p.add_argument("--server_python", default=os.environ.get("ROLT_SERVE_PYTHON", sys.executable))
     p.add_argument("--gpu_mem", type=float, default=0.4, help="vLLM gpu_memory_utilization")
@@ -75,8 +78,28 @@ def latency(timings: list[dict]) -> dict:
             "runaway_plans": sum(bool(t.get("runaway")) for t in timings)}  # fmt: skip
 
 
-def summarize(log_dir: str, suites: list[str]) -> dict:
-    """Per-suite success (mean of task rates, as in VLA-0) and overall (mean of suites)."""
+def _load_task_classification(path: str | None = None) -> dict[tuple[str, str], dict]:
+    """Load LIBERO-plus task_classification.json -> {(suite, task_name): entry} if available."""
+    candidates: list[Path] = []
+    if path:
+        candidates.append(Path(path))
+    if os.environ.get("LIBERO_BENCHMARK_ROOT"):
+        candidates.append(Path(os.environ["LIBERO_BENCHMARK_ROOT"]) / "benchmark" / "task_classification.json")
+    if os.environ.get("LIBERO_PLUS_ROOT"):
+        candidates.append(Path(os.environ["LIBERO_PLUS_ROOT"]) / "libero" / "libero" / "benchmark" / "task_classification.json")
+    for c in candidates:
+        if c.is_file():
+            raw = json.loads(c.read_text())
+            out = {}
+            for suite, items in raw.items():
+                for item in items:
+                    out[(suite, item["name"])] = item
+            return out
+    return {}
+
+
+def summarize(log_dir: str, suites: list[str], task_classification: str | None = None) -> dict:
+    """Per-suite success (mean of task rates, as in VLA-0) and overall (mean of suites), plus LIBERO-plus categories."""
     out = {"suites": {}}
     for suite in suites:
         tasks = {}
@@ -96,6 +119,40 @@ def summarize(log_dir: str, suites: list[str]) -> dict:
         "success": sum(s["success"] for s in out["suites"].values()),
         "total": sum(s["total"] for s in out["suites"].values()),
     }
+    cls_map = _load_task_classification(task_classification)
+    if cls_map:
+        cats: dict[str, list[float]] = {}
+        cat_counts: dict[str, list[int]] = {}
+        diffs: dict[str, list[float]] = {}
+        for suite, sdata in out["suites"].items():
+            for tname, tdata in sdata["tasks"].items():
+                meta = cls_map.get((suite, tname))
+                if not meta:
+                    continue
+                cat = meta["category"]
+                cats.setdefault(cat, []).append(tdata["success_rate"])
+                c = cat_counts.setdefault(cat, [0, 0])
+                c[0] += tdata["success"]
+                c[1] += tdata["total"]
+                lvl = f"level_{meta.get('difficulty_level', 0)}"
+                diffs.setdefault(lvl, []).append(tdata["success_rate"])
+        if cats:
+            out["categories"] = {
+                cat: {
+                    "success_rate": sum(vals) / len(vals),
+                    "success": cat_counts[cat][0],
+                    "total": cat_counts[cat][1],
+                    "num_tasks": len(vals),
+                }
+                for cat, vals in sorted(cats.items())
+            }
+            all_s = sum(v["success"] for v in out["categories"].values())
+            all_t = sum(v["total"] for v in out["categories"].values())
+            out["overall_micro"] = {"success_rate": all_s / all_t if all_t else None, "success": all_s, "total": all_t}
+            out["difficulty"] = {
+                lvl: {"success_rate": sum(vals) / len(vals), "num_tasks": len(vals)}
+                for lvl, vals in sorted(diffs.items())
+            }
     timings = [t for f in Path(log_dir).glob("*/*/results.json") for t in json.loads(f.read_text()).get("timings", [])]
     out["latency"] = latency(timings)
     steps = [s for f in Path(log_dir).glob("*/*/results.json") for s in json.loads(f.read_text()).get("steps", [])]
@@ -129,7 +186,17 @@ def main() -> None:
     gpu = visible[local_rank] if visible else str(local_rank)
     os.environ.setdefault("MUJOCO_GL", "egl")
     os.environ["MUJOCO_EGL_DEVICE_ID"] = gpu  # a physical device index, like CUDA_VISIBLE_DEVICES entries
-    pairs = [(s, t) for s in suites for t in suite_tasks(s)][rank::world]
+    cls_map = _load_task_classification(args.task_classification)
+    wanted_cats = {c.strip() for c in args.categories.split(",") if c.strip()}
+    all_pairs: list[tuple[str, str]] = []
+    for s in suites:
+        tasks = suite_tasks(s)
+        if wanted_cats:
+            tasks = [t for t in tasks if cls_map.get((s, t), {}).get("category") in wanted_cats]
+        if args.max_tasks_per_suite > 0:
+            tasks = tasks[: args.max_tasks_per_suite]
+        all_pairs.extend((s, t) for t in tasks)
+    pairs = all_pairs[rank::world]
 
     os.makedirs(log_dir, exist_ok=True)
     sock = f"/tmp/rolt_libero_{os.getpid()}.sock"
@@ -160,11 +227,14 @@ def main() -> None:
         server.terminate()
         server.wait()
 
-    summary = summarize(log_dir, suites)
+    summary = summarize(log_dir, suites, args.task_classification)
     with open(os.path.join(log_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     for suite, s in summary["suites"].items():
         print(f"{suite}: {100 * s['success_rate']:.2f}% ({s['success']}/{s['total']})")
+    if summary.get("categories"):
+        for cat, c in summary["categories"].items():
+            print(f"  [{cat}]: {100 * c['success_rate']:.2f}% ({c['success']}/{c['total']})")
     if summary["overall"]["success_rate"] is not None:
         o = summary["overall"]
         print(f"overall: {100 * o['success_rate']:.2f}% ({o['success']}/{o['total']})")

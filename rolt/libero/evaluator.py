@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+import functools
 import os
+import sys
 
 import numpy as np
 from PIL import Image
@@ -33,35 +35,70 @@ def _ensure_libero_config() -> None:
     """(Re)write $LIBERO_CONFIG_PATH/config.yaml if missing or stale; must run before ``libero`` is imported."""
     import yaml
 
+    # PyTorch >= 2.6 defaults torch.load to weights_only=True, which breaks LIBERO/LIBERO-plus .pruned_init files.
+    os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    plus_root = os.environ.get("LIBERO_PLUS_ROOT")
+    if plus_root and plus_root not in sys.path:
+        sys.path.insert(0, plus_root)
+
     config_dir = os.environ.setdefault("LIBERO_CONFIG_PATH", "/tmp/libero_config")
     config_file = os.path.join(config_dir, "config.yaml")
     os.makedirs(config_dir, exist_ok=True)
+    bench_root = os.environ.get("LIBERO_BENCHMARK_ROOT")
+    if not bench_root and plus_root:
+        bench_root = os.path.join(plus_root, "libero", "libero")
+
     if os.path.exists(config_file):
         with open(config_file) as f:
             existing = yaml.safe_load(f) or {}
-        if all(os.path.exists(p) for k, p in existing.items() if k != "datasets"):
+        root_ok = (not bench_root) or (os.path.realpath(existing.get("benchmark_root", "")) == os.path.realpath(bench_root))
+        if root_ok and all(os.path.exists(p) for k, p in existing.items() if k != "datasets"):
             return
+
+    if bench_root:
+        # Write config before importing libero so libero/libero/__init__.py does not block on interactive input().
+        cfg = {
+            "benchmark_root": bench_root,
+            "bddl_files": os.path.join(bench_root, "bddl_files"),
+            "init_states": os.path.join(bench_root, "init_files"),
+            "datasets": os.path.join(bench_root, "..", "datasets"),
+            "assets": os.path.join(bench_root, "assets"),
+        }
+        with open(config_file, "w") as f:
+            yaml.dump(cfg, f)
+        return
+
     from libero.libero import get_default_path_dict
 
     with open(config_file, "w") as f:
         yaml.dump(get_default_path_dict(), f)
 
 
-def suite_tasks(suite: str) -> list[str]:
+@functools.lru_cache(maxsize=None)
+def _get_benchmark(suite: str):
     _ensure_libero_config()
     from libero.libero import benchmark
 
-    return [t.name for t in benchmark.get_benchmark_dict()[suite]().tasks]
+    return benchmark.get_benchmark_dict()[suite]()
+
+
+@functools.lru_cache(maxsize=None)
+def _task_index(suite: str) -> dict[str, int]:
+    return {t.name: i for i, t in enumerate(_get_benchmark(suite).tasks)}
+
+
+def suite_tasks(suite: str) -> list[str]:
+    return [t.name for t in _get_benchmark(suite).tasks]
 
 
 def make_env(suite: str, task_name: str):
     """(env, init_states, instruction); the env seed affects object placement even with a fixed initial state."""
     _ensure_libero_config()
-    from libero.libero import benchmark, get_libero_path
+    from libero.libero import get_libero_path
     from libero.libero.envs import OffScreenRenderEnv
 
-    tasks = benchmark.get_benchmark_dict()[suite]()
-    i = [t.name for t in tasks.tasks].index(task_name)
+    tasks = _get_benchmark(suite)
+    i = _task_index(suite)[task_name]
     task = tasks.tasks[i]
     env = OffScreenRenderEnv(
         bddl_file_name=os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file),
